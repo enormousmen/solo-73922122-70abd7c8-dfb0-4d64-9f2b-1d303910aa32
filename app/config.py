@@ -110,6 +110,15 @@ class Settings:
     default_max_depth: int
     fetch_timeout: int
     secret_key: str
+    # Demo-only fault injection: side -> the depth at which it starts failing
+    # ("0" or "" is off).  Not meant for real deployments.
+    fault_release_fetch: str = "0"
+    fault_candidate_fetch: str = "0"
+    # Demo-only: abort the process at that depth right after the step's cache
+    # is promoted but before its progress is saved.
+    fault_crash_depth: int = 0
+    # Enables the on-page demo controls that toggle the faults above at runtime.
+    demo_faults: bool = False
 
     @property
     def session_dir(self) -> Path:
@@ -125,6 +134,44 @@ class Settings:
 
     def image_names(self) -> list[str]:
         return [img["name"] for img in self.images]
+
+    def with_faults(
+        self,
+        release: str | None = None,
+        candidate: str | None = None,
+        crash_depth: int | None = None,
+    ) -> "Settings":
+        """Demo helper: return a copy with different fault settings."""
+        from dataclasses import replace
+
+        return replace(
+            self,
+            fault_release_fetch=(
+                self.fault_release_fetch if release is None else release
+            ),
+            fault_candidate_fetch=(
+                self.fault_candidate_fetch if candidate is None else candidate
+            ),
+            fault_crash_depth=(
+                self.fault_crash_depth if crash_depth is None else crash_depth
+            ),
+        )
+
+    def fault_for(self, side: str, depth: int) -> bool:
+        """True if the demo fault injection should fail this side at ``depth``.
+
+        ``FAULT_RELEASE_FETCH`` / ``FAULT_CANDIDATE_FETCH`` hold a depth.  At
+        that depth (and deeper) the named side fails as if the remote refused
+        its pinned commit, while the other side is fetched normally.
+        """
+        raw = str(getattr(self, "fault_%s_fetch" % side, "0")).strip()
+        if raw in ("", "0"):
+            return False
+        try:
+            start = int(raw)
+        except ValueError:
+            return False
+        return start > 0 and depth >= start
 
 
 def load_settings(env: Mapping[str, str] | None = None) -> Settings:
@@ -142,6 +189,10 @@ def load_settings(env: Mapping[str, str] | None = None) -> Settings:
         default_max_depth=_int_env(env, "DEFAULT_MAX_DEPTH", 20, 1),
         fetch_timeout=_int_env(env, "FETCH_TIMEOUT", 180, 5),
         secret_key=env.get("FLASK_SECRET_KEY", "dev-only-change-me"),
+        fault_release_fetch=env.get("FAULT_RELEASE_FETCH", "0"),
+        fault_candidate_fetch=env.get("FAULT_CANDIDATE_FETCH", "0"),
+        fault_crash_depth=_int_env(env, "FAULT_CRASH_DEPTH", 0, 0),
+        demo_faults=env.get("DEMO_FAULTS", "0") not in ("0", "false", "no", ""),
     )
     if settings.default_max_depth > MAX_DEPTH_LIMIT:
         raise ConfigError("DEFAULT_MAX_DEPTH must be <= %d" % MAX_DEPTH_LIMIT)

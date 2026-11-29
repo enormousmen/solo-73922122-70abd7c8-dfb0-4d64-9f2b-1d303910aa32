@@ -3,7 +3,13 @@
   <h2>合并基准与构建清单</h2>
 
   {% if not analysis %}
-    <p class="muted">尚未拉取。点击“开始限深拉取”后才会用限深取得的历史计算基准。</p>
+    {% if session.last_step and not session.last_step.ok and session.last_step.attempted_depth %}
+      <p class="muted">最近一步拉取失败，暂无新的结论。故障解除后点“重试本步”，复查将只使用上一次两端都成功并已记入进度的历史。</p>
+    {% elif session.progress_repair %}
+      <p class="muted">上一次拉取未记入进度，复查只用深度 {{ session.progress_repair.rolled_back_to }} 的历史。请点“重试本步”从原深度继续。</p>
+    {% else %}
+      <p class="muted">尚未拉取。点击“开始限深拉取”后才会用限深取得的历史计算基准。</p>
+    {% endif %}
   {% elif analysis.status == 'pending' %}
     <div class="verdict pending">
       <strong>基准未确认</strong>
@@ -30,6 +36,10 @@
       </p>
       <p class="muted">深度 {{ analysis.depth }} / {{ analysis.max_depth }}{% if analysis.shallow %} · 浅历史边界均位于基准之下，故基准可信{% endif %}。</p>
     </div>
+  {% endif %}
+
+  {% if analysis and not analysis.from_committed %}
+    <p class="note">该结论来自未记入进度的历史（暂存数据），重启后会被丢弃；只在整步成功并保存后才作为复查依据。</p>
   {% endif %}
 
   {% if analysis and analysis.selection %}

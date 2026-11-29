@@ -8,6 +8,7 @@ bare cache repositories.
 from __future__ import annotations
 
 import os
+import shutil
 import subprocess
 from dataclasses import dataclass
 from pathlib import Path
@@ -139,6 +140,88 @@ def init_cache_repo(path: Path) -> None:
     git_text(["init", "--bare", "--quiet", str(path)])
     git_text(["config", "gc.auto", "0"], cwd=path)
     git_text(["config", "maintenance.auto", "false"], cwd=path)
+
+
+def copy_cache_tree(source: Path, target: Path) -> None:
+    """Copy a bare repository, hard-linking objects.
+
+    Object files are immutable once written, so hard links are safe and avoid
+    copying the (potentially large) object store.  Everything else -- refs,
+    ``shallow``, ``FETCH_HEAD``, config -- is copied so that writing in the
+    target cannot affect the source.  Used to build an uncommitted "next"
+    generation before atomically promoting it.
+    """
+    if target.exists():
+        shutil.rmtree(target)
+    target.mkdir(parents=True)
+    for root, dirs, files in os.walk(source):
+        root_path = Path(root)
+        rel = root_path.relative_to(source)
+        dest_dir = target / rel
+        dest_dir.mkdir(parents=True, exist_ok=True)
+        objects_root = rel.parts[:1] == ("objects",)
+        for name in files:
+            src = root_path / name
+            dst = dest_dir / name
+            if objects_root:
+                try:
+                    os.link(src, dst)
+                    continue
+                except OSError:
+                    # Different filesystem or link limit: fall back to a copy.
+                    pass
+            shutil.copy2(src, dst)
+        # ``dirs`` is intentionally unused: os.walk creates every directory it
+        # visits, and empty directories do not need to exist in a bare repo.
+        _ = dirs
+
+
+def promote_cache_tree(staged: Path, live: Path) -> None:
+    """Replace ``live`` with ``staged``, keeping the old tree as ``.prev``.
+
+    The previous generation is kept until the caller has saved the matching
+    progress record, so a crash between the swap and the save can still be
+    rolled back to the exact history that goes with the saved record.
+    """
+    retired = live.with_name(live.name + ".prev")
+    if retired.exists():
+        shutil.rmtree(retired)
+    if live.exists():
+        os.replace(live, retired)
+    os.replace(staged, live)
+
+
+def discard_previous_cache(live: Path) -> None:
+    shutil.rmtree(live.with_name(live.name + ".prev"), ignore_errors=True)
+
+
+def rollback_cache_tree(live: Path) -> bool:
+    """Put the previous generation back after an interrupted promotion."""
+    retired = live.with_name(live.name + ".prev")
+    if not retired.exists():
+        shutil.rmtree(live, ignore_errors=True)
+        return False
+    shutil.rmtree(live, ignore_errors=True)
+    os.replace(retired, live)
+    return True
+
+
+_GENERATION_FILE = "build-filter-generation"
+
+
+def write_cache_generation(repo: Path, generation: int) -> None:
+    # Unlink first: the file may be a hard link shared with the previous
+    # generation (copy_cache_tree links only objects, but stay defensive).
+    path = repo / _GENERATION_FILE
+    path.unlink(missing_ok=True)
+    path.write_text("%d\n" % generation)
+
+
+def read_cache_generation(repo: Path) -> int:
+    try:
+        return int((repo / _GENERATION_FILE).read_text().strip() or 0)
+    except (OSError, ValueError):
+        return 0
 
 
 def fetch_commit(

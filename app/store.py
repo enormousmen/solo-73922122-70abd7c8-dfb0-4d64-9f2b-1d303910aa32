@@ -22,10 +22,22 @@ If any boundary lies outside ``B``'s ancestry, the cut-off history may hide a
 second, incomparable merge base.  In that case we keep deepening while depth
 remains, and otherwise recommend a full build.  The same applies when no base
 is found at all while the repository is shallow.
+
+Progress is committed all-or-nothing
+------------------------------------
+A step is fetched into a staging copy of the cache, never the committed one.
+Only when both sides succeed is the staged tree promoted and the record --
+depth, per-side state and analysis -- saved.  A failed side therefore cannot
+leave a newer, half-fetched history behind for "分析当前状态" to draw a
+conclusion from.  Cache generations are numbered and recorded inside the cache
+and in the session document; a restart that finds a promoted generation which
+the record never adopted rolls it back, so review and retry use the depth of
+the last step that was both finished on both sides and recorded.
 """
 
 from __future__ import annotations
 
+import copy
 import json
 import os
 import shutil
@@ -42,6 +54,9 @@ PHASE_PARTIAL = "partial"
 PHASE_READY = "ready"
 PHASE_FULL = "full"
 
+SIDES = ("release", "candidate")
+SIDE_LABELS = {"release": "发布端", "candidate": "候选端"}
+
 PHASE_LABELS = {
     PHASE_NEW: "已记录两端提交，尚未拉取",
     PHASE_PARTIAL: "拉取中，合并基准尚未确认",
@@ -56,6 +71,14 @@ class SessionNotFound(KeyError):
 
 class SessionError(RuntimeError):
     pass
+
+
+class _SimulatedCrash(RuntimeError):
+    """Raised by the demo-only crash injection; the request is aborted."""
+
+    def __init__(self, depth: int):
+        super().__init__("模拟进程在保存进度前退出（深度 %d）" % depth)
+        self.depth = depth
 
 
 def utcnow() -> str:
@@ -94,7 +117,19 @@ class Store:
         return self.settings.session_dir / (session_id + ".json")
 
     def cache_repo(self, session_id: str) -> Path:
+        """The committed cache generation: only ever reflects a finished step."""
         return self.settings.cache_dir / (session_id + ".git")
+
+    def staging_repo(self, session_id: str) -> Path:
+        """Scratch cache generation used while a fetch step is running.
+
+        A failed step throws this away, so the committed cache -- and any
+        analysis derived from it -- never observes a half-fetched history.
+        """
+        return self.settings.cache_dir / (session_id + ".next")
+
+    def _progress_path(self, session_id: str) -> Path:
+        return self.settings.cache_dir / (session_id + ".progress.json")
 
     def list(self) -> list[dict]:
         sessions = []
@@ -107,10 +142,17 @@ class Store:
         return sessions
 
     def get(self, session_id: str) -> dict:
-        try:
-            return json.loads(self._path(session_id).read_text())
-        except FileNotFoundError as exc:
-            raise SessionNotFound(session_id) from exc
+        path = self._path(session_id)  # validates the id first
+        # Taking the per-session lock makes crash repair safe: it can never run
+        # in the middle of another thread's fetch (which holds the same lock
+        # while it promotes the cache and saves progress).
+        with self.lock_for(session_id):
+            try:
+                session = json.loads(path.read_text())
+            except FileNotFoundError as exc:
+                raise SessionNotFound(session_id) from exc
+            self.repair_after_crash(session)
+            return session
 
     def save(self, session: dict) -> None:
         session["updated_at"] = utcnow()
@@ -118,11 +160,131 @@ class Store:
         tmp = path.with_name(path.name + ".tmp-%d" % os.getpid())
         tmp.write_text(json.dumps(session, ensure_ascii=False, indent=2))
         os.replace(tmp, path)
+        self._write_progress_marker(session)
 
     def delete(self, session_id: str) -> None:
         with self.lock_for(session_id):
             self._path(session_id).unlink(missing_ok=True)
+            self._progress_path(session_id).unlink(missing_ok=True)
             shutil.rmtree(self.cache_repo(session_id), ignore_errors=True)
+            shutil.rmtree(self.staging_repo(session_id), ignore_errors=True)
+            shutil.rmtree(
+                self.cache_repo(session_id).with_name(session_id + ".git.prev"),
+                ignore_errors=True,
+            )
+
+    def repair_after_crash(self, session: dict) -> bool:
+        """Roll back a step that died between cache swap and progress save.
+
+        A fetch step (1) writes the new cache generation to a staging tree,
+        (2) promotes it over the committed tree, (3) saves the session record
+        and (4) writes the progress marker.  Steps 3 and 4 own the same
+        ``cache_generation`` number, which is also stored inside the promoted
+        cache.  Therefore, on load:
+
+        * record generation == cache generation -> the step was recorded;
+        * progress marker == record generation    -> the step was recorded;
+        * otherwise the promoted cache was never recorded (a crash in step 3)
+          -> restore the last committed snapshot and put the previous cache
+          generation back, so every later review uses the original depth.
+        """
+        generation = int(session.get("cache_generation", 0))
+        cache = self.cache_repo(session["id"])
+        marker = self._read_progress(session["id"])
+        cache_generation = (
+            gitops.read_cache_generation(cache) if (cache / "HEAD").exists() else None
+        )
+        session["progress_repair"] = None
+
+        if cache_generation is not None and cache_generation != generation:
+            if marker is not None and int(marker.get("generation", 0)) == cache_generation:
+                # The record on disk was not the one that matched the cache but
+                # the marker says this generation was saved: treat the record as
+                # authoritative and only re-sync the marker.
+                self._write_progress_marker(session)
+                return False
+            if gitops.rollback_cache_tree(cache):
+                session["progress_repair"] = {
+                    "at": utcnow(),
+                    "rolled_back_to": int(session.get("depth", 0)),
+                    "discarded_generation": cache_generation,
+                }
+                self._event(
+                    session,
+                    "crash-recovered",
+                    "检测到缓存已更新但进度未保存；已恢复上一代缓存，复查与重试只用深度 %d 的历史"
+                    % session.get("depth", 0),
+                    rolled_back_to=session.get("depth", 0),
+                    discarded_generation=cache_generation,
+                )
+                self.save(session)
+                return True
+            # No previous generation to fall back to: drop the unrecorded one.
+
+        if cache_generation is None or cache_generation == generation:
+            # The committed cache matches the record.  A leftover previous
+            # generation can only come from a crash after the save; drop it.
+            gitops.discard_previous_cache(cache)
+            if marker is None:
+                try:
+                    self._write_progress_marker(session)
+                except OSError:
+                    pass
+            return False
+
+        committed = session.get("committed") or {}
+        session["depth"] = int(committed.get("depth", 0))
+        session["fetch"] = copy.deepcopy(
+            committed.get("fetch")
+            or {side: {"ok": None, "depth": 0, "error": None} for side in SIDES}
+        )
+        session["analysis"] = copy.deepcopy(committed.get("analysis"))
+        session["phase"] = committed.get("phase", PHASE_NEW)
+        session["cache_generation"] = int(committed.get("generation", 0))
+        shutil.rmtree(cache, ignore_errors=True)
+        shutil.rmtree(self.staging_repo(session["id"]), ignore_errors=True)
+        session["progress_repair"] = {
+            "at": utcnow(),
+            "rolled_back_to": session["depth"],
+            "discarded_generation": generation,
+        }
+        session["last_step"] = {
+            "at": utcnow(),
+            "from_depth": session["depth"],
+            "attempted_depth": None,
+            "ok": False,
+            "from_committed": False,
+            "failed_sides": [],
+            "errors": {},
+            "rolled_back_to": session["depth"],
+        }
+        self._event(
+            session,
+            "crash-recovered",
+            "检测到未记入进度的缓存更新；已回退到深度 %d 并丢弃该缓存，重试从原深度继续"
+            % session["depth"],
+            rolled_back_to=session["depth"],
+            discarded_generation=generation,
+        )
+        self.save(session)
+        return True
+
+    def _write_progress_marker(self, session: dict) -> None:
+        marker = {
+            "generation": int(session.get("cache_generation", 0)),
+            "depth": int(session.get("depth", 0)),
+            "updated_at": session.get("updated_at"),
+        }
+        path = self._progress_path(session["id"])
+        tmp = path.with_name(path.name + ".tmp-%d" % os.getpid())
+        tmp.write_text(json.dumps(marker))
+        os.replace(tmp, path)
+
+    def _read_progress(self, session_id: str) -> dict | None:
+        try:
+            return json.loads(self._progress_path(session_id).read_text())
+        except (OSError, ValueError, json.JSONDecodeError):
+            return None
 
     # -- helpers -----------------------------------------------------------
 
@@ -203,6 +365,10 @@ class Store:
                 "release": {"ok": None, "depth": 0, "error": None},
                 "candidate": {"ok": None, "depth": 0, "error": None},
             },
+            # Outcome of the most recent step, kept even when it failed so the
+            # page can name the failed side.  ``depth`` above only moves when
+            # every side succeeded and the whole step was committed.
+            "last_step": None,
             "live_tips": {
                 release_branch: release_sha,
                 candidate_branch: candidate_sha,
@@ -221,13 +387,46 @@ class Store:
         )
         self.save(session)
         gitops.init_cache_repo(self.cache_repo(session_id))
+        gitops.write_cache_generation(self.cache_repo(session_id), 0)
         return session
 
-    # -- fetch -------------------------------------------------------------
+    # -- committed progress and crash recovery --------------------------------
+
+    def _committed_snapshot(self, session: dict) -> dict:
+        """The part of the record that a fully committed step owns."""
+        return {
+            "generation": session.get("cache_generation", 0),
+            "depth": session.get("depth", 0),
+            "phase": session.get("phase", PHASE_NEW),
+            "fetch": copy.deepcopy(session.get("fetch")),
+            "analysis": copy.deepcopy(session.get("analysis")),
+        }
+
+    def _load(self, session_id: str) -> dict:
+        """Load a session, filling fields added after older documents were saved."""
+        session = self.get(session_id)
+        session.setdefault("last_step", None)
+        session.setdefault("cache_generation", 0)
+        session.setdefault("committed", None)
+        for side in SIDES:
+            session.setdefault(
+                "fetch", {}
+            ).setdefault(side, {"ok": None, "depth": 0, "error": None})
+        # A staging directory is never part of committed progress: it is either
+        # an interrupted attempt or the residue of a crash between promote and
+        # save.  Either way it must not influence analysis.
+        shutil.rmtree(self.staging_repo(session_id), ignore_errors=True)
+        return session
+
+    def commit_progress(self, session: dict) -> None:
+        """Persist depth + fetch state + analysis + cache generation together."""
+        session["cache_generation"] = session.get("cache_generation", 0) + 1
+        session["committed"] = self._committed_snapshot(session)
+        self.save(session)
 
     def fetch_step(self, session_id: str) -> dict:
         with self.lock_for(session_id):
-            session = self.get(session_id)
+            session = self._load(session_id)
             if session["paused"]:
                 raise SessionError("拉取已暂停，请先点“继续拉取”")
             if session["phase"] == PHASE_READY:
@@ -236,19 +435,43 @@ class Store:
                 raise SessionError("已达到拉取深度上限；可点“分析当前状态”查看结论")
 
             self.refresh_live_tips(session)
+            previous_depth = session["depth"]
             new_depth = min(
                 session["max_depth"], session["depth"] + session["step"]
             )
             cache = self.cache_repo(session_id)
-            gitops.init_cache_repo(cache)
+            staged = self.staging_repo(session_id)
+            # Any leftover staging directory is from an interrupted attempt and
+            # was never committed; it must not be trusted or reused.
+            shutil.rmtree(staged, ignore_errors=True)
+
+            # Work on a private copy of the committed cache.  Only a fully
+            # successful step is promoted to the committed path, so both a
+            # failed step and a crash before ``commit_progress`` leave the old
+            # history (and the analysis derived from it) intact.
+            initialised = (cache / "HEAD").exists()
+            gitops.copy_cache_tree(cache, staged)
+            if not initialised:
+                gitops.init_cache_repo(staged)
 
             errors: dict[str, str] = {}
-            for side in ("release", "candidate"):
+            faulted: list[str] = []
+            for side in SIDES:
                 sha = session["pinned"][side]
                 branch = session["%s_branch" % side]
+                fault = self.settings.fault_for(side, new_depth)
+                if fault:
+                    # Demo-only: make exactly this side fail, as a flaky or
+                    # misconfigured remote would, without touching the other.
+                    faulted.append(side)
+                    errors[side] = "%s(%s): 已启用故障注入，模拟无法取得记录提交" % (
+                        branch,
+                        sha[:8],
+                    )
+                    continue
                 try:
                     gitops.fetch_commit(
-                        cache,
+                        staged,
                         session["repo_url"],
                         sha,
                         new_depth,
@@ -256,30 +479,85 @@ class Store:
                     )
                 except gitops.GitError as exc:
                     errors[side] = "%s(%s): %s" % (branch, sha[:8], exc)
-                    session["fetch"][side].update({"ok": False, "error": str(exc)})
-                    self._event(
-                        session,
-                        "fetch-failed",
-                        "%s 的记录提交拉取失败" % branch,
-                        side=side,
-                        sha=sha,
-                        error=str(exc),
-                    )
 
             if errors:
-                # Session depth stays where it was so the step can be retried;
-                # records are only advanced as a whole on success.
+                # Discard the half-fetched generation.  Session depth, the
+                # committed cache and the last good analysis stay untouched,
+                # so "分析当前状态" and a retry both use the previous depth.
+                shutil.rmtree(staged, ignore_errors=True)
+                session["last_step"] = {
+                    "at": utcnow(),
+                    "from_depth": session["depth"],
+                    "attempted_depth": new_depth,
+                    "ok": False,
+                    "from_committed": True,
+                    "failed_sides": sorted(errors),
+                    "errors": errors,
+                }
+                for side in SIDES:
+                    session["fetch"][side] = {
+                        "ok": side not in errors,
+                        "error": errors.get(side),
+                        # Only the previous committed depth is known good.
+                        "depth": session["depth"],
+                    }
+                self._event(
+                    session,
+                    "fetch-failed",
+                    "限深 %d 拉取失败（%s）；保持深度 %d 与上一次可信分析，可重试"
+                    % (
+                        new_depth,
+                        "、".join(SIDE_LABELS[s] for s in sorted(errors)),
+                        session["depth"],
+                    ),
+                    failed_sides=sorted(errors),
+                    attempted_depth=new_depth,
+                    faulted=sorted(faulted),
+                )
                 self.save(session)
                 raise SessionError(
-                    "限深 %d 拉取失败；会话深度未推进，可重试。%s"
-                    % (new_depth, "；".join(errors.values()))
+                    "限深 %d 拉取失败：%s。会话深度仍为 %d，已丢弃本次暂存缓存，可重试。"
+                    % (
+                        new_depth,
+                        "；".join(
+                            "%s %s" % (SIDE_LABELS[s], errors[s])
+                            for s in sorted(errors)
+                        ),
+                        session["depth"],
+                    )
                 )
 
-            for side in ("release", "candidate"):
-                session["fetch"][side].update(
-                    {"ok": True, "depth": new_depth, "error": None}
-                )
+            # Whole step succeeded: from here the step's progress is applied to
+            # the in-memory record.  It is evaluated against the staged
+            # generation and only persisted together with the promoted cache.
+            for side in SIDES:
+                session["fetch"][side] = {
+                    "ok": True,
+                    "error": None,
+                    "depth": new_depth,
+                }
             session["depth"] = new_depth
+            self._evaluate(session, cache=staged)
+            session["last_step"] = {
+                "at": utcnow(),
+                "from_depth": previous_depth,
+                "attempted_depth": new_depth,
+                "ok": True,
+                "from_committed": True,
+                "failed_sides": [],
+                "errors": {},
+            }
+            # The new cache generation carries the number it will be recorded
+            # under.  A restart compares it with the session record: a cache
+            # whose number is not in the record was never committed.
+            next_generation = int(session.get("cache_generation", 0)) + 1
+            gitops.write_cache_generation(staged, next_generation)
+            gitops.promote_cache_tree(staged, cache)
+            if new_depth == self.settings.fault_crash_depth:
+                # Demo-only crash between cache promotion and progress save.
+                raise _SimulatedCrash(new_depth)
+            self.commit_progress(session)
+            gitops.discard_previous_cache(cache)
             self._event(
                 session,
                 "fetch",
@@ -287,7 +565,6 @@ class Store:
                 % (new_depth, session["step"]),
                 depth=new_depth,
             )
-            self._evaluate(session)
             self.save(session)
             return session
 
@@ -375,11 +652,43 @@ class Store:
 
     def analyze(self, session_id: str) -> dict:
         with self.lock_for(session_id):
-            session = self.get(session_id)
+            session = self._load(session_id)
             self.refresh_live_tips(session)
-            self._evaluate(session)
+            last_step = session.get("last_step")
+            if last_step and not last_step.get("ok"):
+                # A failed step must not replace the last trustworthy analysis.
+                # Keep the stored basis (last step where both sides succeeded
+                # and progress was recorded) and only annotate the failure.
+                if session.get("analysis"):
+                    self._event(
+                        session,
+                        "analyze",
+                        "复查沿用深度 %d 的历史（上一次两端都成功并已记入进度）；"
+                        "失败端见“最近一步”" % session["depth"],
+                        failed_sides=last_step.get("failed_sides", []),
+                    )
+                elif self._committed_cache_or_none(session) is None:
+                    session["analysis"] = None
+                    self._event(
+                        session,
+                        "analyze",
+                        "尚无两端都成功并已记入进度的历史，无法复查；请先重试本步",
+                        failed_sides=last_step.get("failed_sides", []),
+                    )
+                else:
+                    self._evaluate(session)
+            else:
+                self._evaluate(session)
             self.save(session)
             return session
+
+    def retry_step(self, session_id: str) -> dict:
+        """Retry from the committed depth using the pinned commits."""
+        with self.lock_for(session_id):
+            session = self._load(session_id)
+            if session["phase"] == PHASE_READY:
+                raise SessionError("合并基准已确认，无需继续拉取")
+        return self.fetch_step(session_id)
 
     def view(self, session_id: str) -> dict:
         """Return the stored session with freshly detected branch tips only.
@@ -388,10 +697,24 @@ class Store:
         page refresh cannot change the phase on its own.
         """
         with self.lock_for(session_id):
-            session = self.get(session_id)
+            session = self._load(session_id)
             self.refresh_live_tips(session)
             self.save(session)
             return session
+
+    def _committed_cache_or_none(self, session: dict) -> Path | None:
+        """The cache holding only steps that were both finished and recorded."""
+        cache = self.cache_repo(session["id"])
+        if not (cache / "HEAD").exists():
+            return None
+        if self._read_progress(session["id"]) is None:
+            return None
+        if (session.get("last_step") or {}).get("ok") is False and not session.get(
+            "committed"
+        ):
+            # The very first step failed: no history was ever recorded.
+            return None
+        return cache
 
     def _is_ancestor(self, cache: Path, ancestor: str, descendant: str) -> bool:
         proc = gitops.run_git(
@@ -417,9 +740,17 @@ class Store:
                 return False
         return True
 
-    def _evaluate(self, session: dict) -> None:
-        """Recompute phase and analysis from the commits in the cache."""
-        cache = self.cache_repo(session["id"])
+    def _evaluate(
+        self, session: dict, cache: Path | None = None, from_committed: bool = True
+    ) -> None:
+        """Recompute phase and analysis from the commits in the cache.
+
+        ``cache`` defaults to the committed generation.  ``fetch_step`` passes
+        the staged generation explicitly, but only after both sides succeeded,
+        and marks the result as recorded because it promotes the cache directly
+        afterwards.
+        """
+        cache = cache or self.cache_repo(session["id"])
         settings = self.settings
         release_sha = session["pinned"]["release"]
         candidate_sha = session["pinned"]["candidate"]
@@ -448,6 +779,7 @@ class Store:
         boundaries = gitops.shallow_boundaries(cache)
         depth = session["depth"]
         at_limit = depth >= session["max_depth"]
+        committed_cache = from_committed
 
         def snapshot(status: str, reason_code: str, reason: str, **extra) -> dict:
             data = {
@@ -463,6 +795,9 @@ class Store:
                 "max_depth": session["max_depth"],
                 "endpoints": endpoints,
                 "selection": None,
+                # True when this conclusion comes from a history that at least
+                # one step finished on both sides and recorded in progress.
+                "from_committed": committed_cache,
             }
             data.update(extra)
             return data
@@ -471,6 +806,19 @@ class Store:
         if missing:
             labels = "、".join(endpoints[s]["label"] for s in missing)
             reason = "记录的%s提交尚未取得（当前限深 %d）" % (labels, depth)
+            last_step = session.get("last_step") or {}
+            failed = [s for s in last_step.get("failed_sides", []) if s in missing]
+            if failed:
+                # Never turn a failed pull into a "full build" conclusion.  The
+                # analysis keeps referring to the last recorded depth; the
+                # failure itself is reported from ``last_step``.
+                session["phase"] = (
+                    PHASE_FULL
+                    if session.get("analysis") and session["analysis"].get("status") == "full"
+                    else PHASE_PARTIAL
+                )
+                session["analysis"] = None
+                return
             if at_limit:
                 session["phase"] = PHASE_FULL
                 session["analysis"] = snapshot(

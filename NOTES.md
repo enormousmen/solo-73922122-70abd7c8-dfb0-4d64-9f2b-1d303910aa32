@@ -1,121 +1,148 @@
 # 实现说明与实测记录
 
-## 1. 实现概要
+## 1. 本次修复概要
+
+问题：限深拉取时若只有一端拉取失败，旧实现已经把另一端的对象写进**唯一的缓存仓库**，但深度不推进。随后的「分析当前状态」会在这份「一端新、一端旧」的缓存上重算，可能把仍停在原深度的浅历史当成新结论（页面显示的深度与分析深度不一致），用户再点拉取则因为深度未推进而被拒或重复失败。另外，若两端都拉完后进程在保存进度前退出，重启后会按已换上的新缓存复查，而不是原深度。
+
+修复分三部分：
 
 | 关注点 | 做法 |
 | --- | --- |
-| 两端提交 | 创建会话时 `git ls-remote --heads` 解析并保存发布/候选 SHA |
-| 限深拉取 | 每步 `git fetch --depth=N --no-tags <url> <sha>`，逐级加深，不超过用户设定上限 |
-| 暂停/推进/继续 | 暂停只置标志；推进直接向样仓裸库写提交（plumbing）；继续后仍按固定 SHA 拉取与计算 |
-| 合并基准 | `git merge-base --all`；0 个 / 多个 / 受浅历史限制分别处理 |
-| 浅历史可信规则 | 所有 `.git/shallow` 边界都必须是基准的祖先，否则不确认 |
-| 目录变化 | `git diff --name-status -z --find-renames <base> <candidate>`，重命名计两边 |
-| 公共目录 | 命中 `shared`/`deploy` 等即全量；否则按镜像目录前缀匹配 |
-| 全量建议 | 基准缺失、不唯一、浅历史无法确认、记录提交不可得、diff 失败 |
-| 展示 | 两端记录提交 + 当前 tip、确认的基准、目录变化、构建清单与依据 |
+| 暂存代际 | 每步把已提交缓存复制到 `caches/<id>.next`（对象用硬链接，不复制对象库），两端都在暂存代际上拉取 |
+| 单端失败 | 任一端失败即删除暂存代际；会话深度、已提交缓存、上次分析都不动；记录 `last_step.failed_sides` 与每端错误 |
+| 复查 | `analyze` 只读已提交代际；存在失败步时沿用上次已记入进度的分析，只追记一条事件，不重算 |
+| 首次即失败 | 没有任何「两端都成功且已记入进度」的历史时，复查不生成结论（不误报全量），提示先重试 |
+| 整步提交 | 两端都成功才依次：写缓存代际号 → 换入新代际（旧代际留 `.git.prev`）→ 保存会话记录（深度/两端状态/分析/`committed` 快照/代际号）→ 写进度标记 → 删除 `.git.prev` |
+| 崩溃恢复 | 读取会话时比对「缓存内代际号」与「记录代际号 / 进度标记」；缓存更新但未记入进度时恢复 `.git.prev`、按 `committed` 快照回退，复查与重试都用原深度 |
+| 重试 | 「重试本步」按创建时记录的 SHA、从会话记录的深度重新拉取（不依赖失败尝试留下的任何状态） |
+| 页面 | 顶部与状态表标出失败端；显示「最近一步失败」、原深度、上次可信分析的来源；崩溃恢复后显示「复查与重试只用深度 N 的历史」；提供「重试本步」 |
+| 演示 | `DEMO_FAULTS=1` 时页面出现「故障演示」卡片，可运行时设置发布端/候选端故障深度与「保存进度前退出」深度；`DEMO_CRASH_EXIT=1` 时后者真正让 worker 退出 |
 
-关键文件：`app/store.py`（状态机与可信规则）、`app/gitops.py`（git 与 diff）、`app/sampledata.py`（样仓）。
+关键文件：`app/store.py`（代际/提交/恢复/状态机）、`app/gitops.py`（缓存复制、代际号、换入与回滚）、`app/config.py`（演示故障开关）、`app/__init__.py`（`/analyze`、`/retry`、`/faults` 路由）、`app/templates/session.html`、`app/templates/_status.html`。
 
 ## 2. 自动化测试
 
 ```bash
-python -m pytest tests -q
+python3 -m pyflakes app tests wsgi.py   # 无输出
+python3 -m pytest tests -q
 ```
 
-结果（最后一次完整运行）：
+结果：
 
 ```
-...................................                                      [100%]
-35 passed in 13.61s
+..........................................                               [100%]
+42 passed in 22.71s
 ```
 
-覆盖：
+本次新增 `tests/test_failures.py`（7 项）：
 
-- `tests/test_selection.py`（12）：diff 解析（修改/新增/删除/重命名/复制/空格与中文路径/截断输入）、单镜像、跨目录移动、公共目录、相似前缀不误判、未映射路径。
-- `tests/test_store.py`（10）：真实 git 仓库上的单镜像选择、跨目录移动、公共目录改动、多基准、缺失基准、浅限制到全量并在加深后确认、边界不在基准祖先内的截断、暂停期间推进不影响固定提交、未暂停禁止推进与路径穿越、拉取失败不推进深度、会话隔离。
-- `tests/test_web.py`（7）：首页分支列表、HTTP 全流程（拉取→暂停→推进→继续→清单）、推进只改 live tip、未暂停拒绝推进、非法会话/分支/深度、删除会话、健康检查。
-- `tests/test_pages.py`（3）：全量阶段页面渲染、404、应用重启后会话与结论保留。
+- `test_one_side_failure_flags_side_and_keeps_last_good_history`：深度 2 两端成功 → 候选端在深度 4 失败；失败端、深度、两端记录深度、无暂存残留；复查结果与深度 2 的分析逐字段相同；故障未解除时重试仍失败且深度不变；解除后从 2 重试到 4，最终得到只含 `web` 的清单。
+- `test_failure_on_first_step_leaves_nothing_to_review`：第一步发布端就失败时深度 0、分析为空，复查不生成全量结论。
+- `test_crash_before_saving_progress_reviews_old_depth_after_restart`：注入「换入缓存后、保存前进度前退出」，新 `Store` 读取时回退到深度 2、恢复上一代缓存（代际号 1）、analysis 不变；复查与重试都用原深度。
+- `test_injected_crash_between_promote_and_save`：同一场景走 HTTP；页面出现「复查与重试只用深度 2 的历史」，重试从 2 到 4。
+- `test_page_names_failed_side`：页面出现「失败端 / 候选端 / 最近一步失败 / 重试本步」，复查提示「复查沿用深度 2 的历史」。
+- `test_demo_fault_toggle_on_page`：只靠页面表单设置并解除故障，完成「失败 → 复查 → 重试成功」。
+- `test_git_fetch_by_sha_still_works_after_generation_copy`：硬链接复制的代际加深后 `git fsck` 通过、对象数增加。
 
-静态检查：
+原有 35 项全部保留通过（含浅历史可信规则、多基准、无共同祖先、暂停推进、会话隔离、重启持久化）。
+
+## 3. 端到端实测（真实 gunicorn / 真实 git）
+
+环境没有 Docker 守护进程（无 docker CLI/socket，`unshare` 返回 `Operation not permitted`，无法启动 rootless 容器），因此用与 `Dockerfile` 完全相同的命令模拟：
 
 ```bash
-python -m pyflakes app tests wsgi.py   # 无输出
+DATA_DIR=/tmp/bf-e2e2/data SAMPLE_REPO_PATH=/tmp/bf-e2e2/data/sample-repo \
+COMMON_PATHS=shared,deploy FETCH_STEP=2 DEFAULT_MAX_DEPTH=20 \
+FLASK_SECRET_KEY=local-demo-secret SEED_SAMPLE_REPO=1 \
+DEMO_FAULTS=1 DEMO_CRASH_EXIT=1 \
+python3 -m gunicorn --bind 127.0.0.1:5081 --workers 1 --threads 8 --timeout 300 wsgi:app
 ```
 
-## 3. 端到端实测（gunicorn 单 worker / 8 线程，真实 HTTP）
-
-启动：
-
-```bash
-DATA_DIR=/tmp/final-data SAMPLE_REPO_PATH=/tmp/final-data/sample-repo \
-FLASK_SECRET_KEY=final FETCH_STEP=2 \
-gunicorn --bind 127.0.0.1:5070 --workers 1 --threads 4 wsgi:app
-```
-
-七个场景（均为真实 git 拉取与计算）：
+HTTP 脚本 `/tmp/e2e_faults.py` 驱动页面等价流程（表单 POST + 跟随重定向 + 读取页面文本）。输出（`OK` 全部命中）：
 
 ```
-main<-feature/api-tweak(6)         phase=ready   code=confirmed       images=['api']
-main<-feature/web-move(6)          phase=ready   code=confirmed       images=['api', 'web']
-main<-feature/deploy(6)            phase=ready   code=confirmed       images=['api', 'web']
-main<-feature/deep(4)              phase=full    code=shallow-limited images=['api', 'web']
-main<-feature/deep(40)             phase=ready   code=confirmed       images=['web']
-criss-a<-criss-b(8)                phase=full    code=multiple-bases  images=['api', 'web']
-main<-feature/orphan(8)            phase=full    code=no-base         images=['api', 'web']
+session d2264a84f15641b0a753a80593991734
+== step 1: both sides succeed at depth 2 ==        depth: 2 / 8
+  OK 尚未找到合并基准        OK 已取得
+== step 2: only the candidate side fails at depth 4 ==  depth: 2 / 8
+  OK 最近一步拉取失败  OK 失败端  OK 候选端  OK 会话深度仍为 2  OK 最近一步失败
+== review after the failure ==                      depth: 2 / 8
+  OK 复查沿用深度 2 的历史   OK 限深 2 内尚未找到合并基准
+== retry while the fault is still present ==        depth: 2 / 8
+  OK 最近一步拉取失败        OK 候选端
+== retry after the fault is cleared (from recorded depth 2) ==  depth: 4 / 8
+  OK 已按记录的提交从原深度重试本步   OK 深度 4 / 8
+== limit reached; conclusion ==                     depth: 8 / 8
+  OK 建议全量构建            OK 构建清单           OK shallow-limited
+phase1 exit=0
+```
+
+```
+session 465cb1de56a24769a40c6643dcb8ff9c
+== step 1: both sides succeed at depth 2 ==        depth: 2 / 6
+  OK 已取得
+== crash request ==
+  response: -1 connection lost: Remote end closed connection without response
+phase2 exit=0
+[gunicorn] Worker (pid:58575) exited with code 70
+[gunicorn] Booting worker with pid: 59050
+== restart recovery ==                             depth: 2 / 6
+  OK 复查与重试只用深度 2 的历史      OK 已拉取深度 2
+== retry from the original recorded depth ==       depth: 4 / 6
+  OK 已按记录的提交从原深度重试本步   OK 深度 4 / 6
+phase3 exit=0
 ```
 
 说明：
 
-- `web-move`：文件 `services/api/legacy.py` 移至 `services/web/legacy.py`，diff 报 `R100`，两个镜像都入选。
-- `deploy`：`deploy/k8s.yaml` 变化命中公共目录 → 全量。
-- `deep(4)`：深度 4 时找不到基准（共同祖先在第 6 层）→ 受浅历史限制 → 全量；`deep(40)` 能确认基准，仅 `web` 变更。
-- criss-cross 返回 2 个基准 → 全量；orphan 无共同祖先 → 全量。
+- 故障 1 的真实性：代码路径是「候选端 fetch 抛错、发布端已成功」，与真实远端单端不可达导致的失败一致；故障开关只决定在哪一步让哪一端失败，失败后的处理与真实异常同一条路径。
+- 故障 2 是**真实进程退出**：worker 在换入缓存后、保存进度前 `os._exit(70)`，连接被断开，gunicorn 重启 worker；新 worker 第一次读会话即触发恢复。
 
-### 暂停期间推进分支
+### 3.1 真实远端故障复测（非注入开关）
+
+脚本 `/tmp/bf_real_fault.py` 直接在裸样仓里删掉被记录的候选提交并 `reflog expire` + `gc --prune=now`，让远端真实地拒绝该 SHA，发布端不受影响：
 
 ```
-pinned candidate before advance: 3efde98c12
-pinned : {'release': '4e0e2ceda4bb...', 'candidate': '3efde98c1253...'}
-live   : {'main': 'f6c78c0ac7ac...',      'feature/web-move': '3a1b988f9652...'}
-advances: 2
-phase ready depth 4 base ee5b93bd12
-changed paths: ['services/web/app.js', 'services/api/legacy.py', 'services/web/legacy.py']
-images: ['api', 'web']
-pause files present: False
+pinned {'release': '0a1cc1b9…', 'candidate': '598fa1a1…'}
+depth 2 analysis status: pending
+pinned candidate object exists after gc: False
+fetch failed as expected: 限深 4 拉取失败：候选端 cand(598fa1a1): git fetch … 
+depth after failure: 2
+failed sides: ['candidate']
+release ok: True candidate ok: False
+review depth: 2
+review analysis unchanged: True
+phase: partial
+retry depth: 4 ok: True
+final phase: ready depth: 6 code: confirmed
+images: ['web']
+OK: real-remote one-sided outage reproduced, reviewed at old depth, retried
 ```
 
-暂停期间分别向发布与候选分支提交（各新增一个文件），继续并拉取后：
-
-- 记录提交（`pinned`）不变，当前 tip（`live`）已变；
-- 合并基准与变更路径只基于记录提交，暂停期间新增的文件未出现在清单中；
-- 页面为两个端各显示一个「已推进」徽标，并给出分支已推进的提示，同时列出记录提交与当前 tip。
-
-### 重启持久化
-
-对同一 `DATA_DIR` 重新创建应用实例（模拟容器重启），会话阶段与基准不变，页面正常渲染（`tests/test_pages.py::test_session_survives_app_restart` 亦覆盖）。
+从备份镜像恢复对象后，重试按记录 SHA 从深度 2 继续，最终得到唯一基准与仅 `web` 的清单；失败期间复查结果与深度 2 的分析逐字段相同。
+- 页面深度（进度条/头部）与复查结论中的深度一致，都是记录的 2。
 
 ## 4. 交付前核对
 
-- [x] 两个镜像各用一个源码目录（`services/api`、`services/web`），公共目录 `shared`、`deploy`。
-- [x] 网页可选发布分支、候选分支、深度上限。
-- [x] 创建即记录两端 SHA；后续只用固定 SHA 限深拉取。
-- [x] 暂停期间可推进样仓分支；继续后仍按原 SHA 计算。
-- [x] 唯一基准按「基准→候选」目录变化选镜像；重命名两边都算。
-- [x] 基准缺失 / 不唯一 / 浅历史无法确认 → 全量建议，并给原因码。
-- [x] 页面列出两端提交、确认的基准、构建清单。
-- [x] Docker Compose 文件已提供并做静态校验；容器构建本身未实测（见第 5 节）。
-- [x] 浅历史与分支推进均已试跑（第 3 节）。
+- [x] 单端失败：整步不做数，会话深度不推进。
+- [x] 页面标出失败端（顶部「失败端」+ 表格「最近一步失败」）。
+- [x] 失败后的复查只用上一次两端都成功且已记入进度的历史（逐字段与上次分析一致）。
+- [x] 没有任何可信历史时复查不生成结论，不误报全量。
+- [x] 两端都完成、保存进度前退出：重启后复查只用原深度，缓存回滚到上一代。
+- [x] 故障解除后按会话记录的提交、从原深度重试。
+- [x] 整步成功才一并更新深度、合并基准和构建建议（`commit_progress` 原子写入）。
+- [x] Docker Compose 提供可启动配置（`DEMO_FAULTS=1`），会话页含故障演示卡片；Compose 文件做结构断言。
+- [x] 自动化测试 42 项通过，pyflakes 无输出；两种故障均以真实 gunicorn + 真实 git 实测。
 - [x] 未提交到 git（用户未要求）。
 
-## 5. 未能实测 / 余项
+## 5. 待办 / 未实测
 
-1. **Docker 构建与 `docker compose up` 未实测**：本环境无 Docker/podman。已完成：
-   - `docker-compose.yml` 用 PyYAML 解析并断言服务、端口、卷、环境变量结构正确；
-   - `Dockerfile` 的最终命令（gunicorn 同参数）已在本地实测通过；
-   - 镜像内步骤仅使用 `python:3.12-slim` + `apt-get install git` + pip 安装，属常规操作。
-   建议在具备 Docker 的机器上执行 `docker compose up --build` 复核。
-2. **多进程部署**：当前持久化与锁是单进程设计，Compose 固定 `--workers 1 --threads 8`。多副本需换共享存储与跨进程锁。
-3. **按 SHA 拉取依赖服务端配置**：样仓已开 `uploadpack.allowAnySHA1InWant`。若真实远端不允许，需要固定到不可变 ref 或改为拉分支后本地校验；若记录提交被强推+GC 清除，需要调整服务端保留策略。
-4. **无鉴权 / 无 CSRF**：定位为内网演示，生产接入前需补认证与 CSRF。
-5. **样仓会自动生成**，如需接入真实仓库，替换 `SAMPLE_REPO_PATH` 指向可由本地访问的仓库（同机裸库或文件 URL），并按需设置 `IMAGES_JSON` / `COMMON_PATHS`。
-6. 本次运行产生的后台验证服务器可能因沙箱限制无法由当前用户终止（`kill` 返回 Permission denied），仅监听本地测试端口，不影响交付文件。
+1. **真实 Docker 构建未实测**：本环境无 Docker 守护进程（见第 3 节）。请在具备 Docker 的机器上执行 `docker compose up --build`，确认：
+   - 首页可选分支、会话页故障卡片出现；
+   - 按 README「演示两种故障」走一遍；
+   - `docker compose down` 后重启，会话与恢复提示保留（命名卷 `build-filter-data`）。
+2. **崩溃窗口的极端情况**：代际比对依赖 `caches/<id>.git` 与 `.git.prev` 在同一文件系统。若数据卷跨文件系统，`os.replace` 会报错并让该步保持旧代际（不会写入错误进度），但需要改为同盘临时目录。
+3. **多进程部署**：仍是单 worker 设计（进程内锁 + JSON 写入），多副本需共享存储与跨进程锁。
+4. **真实远端禁止按 SHA 拉取**：需要改为拉分支 ref 后本地校验 SHA；本次样仓已开启 `allowAnySHA1InWant`/`allowReachableSHA1InWant`。
+5. **无鉴权 / 无 CSRF**：演示定位；`/faults` 仅在 `DEMO_FAULTS=1` 存在，但生产仍需认证、CSRF 与把 `DEMO_*` 关闭。
+6. **后台验证进程**：沙箱内 `kill` 对早期启动的 gunicorn 返回 `Permission denied`（进程属主与当前用户不一致），残留进程只监听本机测试端口，不影响交付文件；后续演示请使用新的空闲端口。

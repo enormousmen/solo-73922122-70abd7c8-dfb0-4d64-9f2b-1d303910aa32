@@ -19,11 +19,18 @@
 
   <div class="controls">
     {% if session.phase in ('new', 'partial') and not session.paused %}
-      <form method="post" action="{{ url_for('fetch_step_route', session_id=session.id) }}">
-        <button type="submit" {% if session.depth >= session.max_depth %}disabled{% endif %}>
-          {% if session.depth == 0 %}开始限深拉取{% else %}再拉取一步（深度 {{ [session.depth + session.step, session.max_depth] | min }}）{% endif %}
-        </button>
-      </form>
+      {% set last = session.last_step %}
+      {% if last and not last.ok %}
+        <form method="post" action="{{ url_for('retry_step_route', session_id=session.id) }}">
+          <button type="submit">重试本步（从深度 {{ session.depth }} 起）</button>
+        </form>
+      {% else %}
+        <form method="post" action="{{ url_for('fetch_step_route', session_id=session.id) }}">
+          <button type="submit" {% if session.depth >= session.max_depth %}disabled{% endif %}>
+            {% if session.depth == 0 %}开始限深拉取{% else %}再拉取一步（深度 {{ [session.depth + session.step, session.max_depth] | min }}）{% endif %}
+          </button>
+        </form>
+      {% endif %}
       <form method="post" action="{{ url_for('pause_route', session_id=session.id) }}">
         <button type="submit" class="secondary">暂停拉取</button>
       </form>
@@ -37,7 +44,35 @@
       <button type="submit" class="secondary">分析当前状态</button>
     </form>
   </div>
-  {% if session.depth >= session.max_depth and session.phase in ('new', 'partial') %}
+
+  {% if session.progress_repair %}
+    <p class="note">上一次拉取在保存进度前被中断（例如进程退出）。复查与重试只用深度 {{ session.progress_repair.rolled_back_to }} 的历史；重启时已丢弃未记入进度的缓存。</p>
+  {% elif session.last_step and not session.last_step.ok and session.last_step.attempted_depth %}
+    <p class="note">最近一步拉取失败，深度仍停在 {{ session.depth }}。{% if session.analysis %}下方结论来自上一次两端都成功并已记入进度的那一步。{% else %}尚未有可复查的结论。{% endif %}</p>
+  {% endif %}
+
+  {% if session.last_step and not session.last_step.ok %}
+    {% set last = session.last_step %}
+    <div class="verdict full step-fail">
+      <strong>最近一步拉取失败</strong>
+      {% if last.attempted_depth %}
+        <p>尝试深度 {{ last.attempted_depth }}，失败端：
+          {% for side in last.failed_sides %}
+            <span class="badge error">{{ '发布端' if side == 'release' else '候选端' }}</span>{% if not loop.last %} {% endif %}
+          {% endfor %}
+          {% if not last.failed_sides %}<span class="badge error">未记入进度</span>{% endif %}
+        </p>
+      {% else %}
+        <p>进程在保存进度前退出；已回退到深度 {{ last.rolled_back_to }}。</p>
+      {% endif %}
+      {% for side, err in last.errors.items() %}
+        <p class="muted"><code>{{ err }}</code></p>
+      {% endfor %}
+      <p class="muted">会话深度仍为 {{ session.depth }}；{% if session.analysis %}下方结论仍来自上一次两端都成功并已记入进度的那一步。{% else %}暂无可用结论，下一次复查也只使用上一次两端都成功并已记入进度的历史。{% endif %}故障解除后可点“重试本步”。</p>
+    </div>
+  {% endif %}
+
+  {% if session.depth >= session.max_depth and session.phase in ('new', 'partial') and not (session.last_step and not session.last_step.ok) %}
     <p class="flash error">已达到深度上限。若仍无法确认基准，请点“分析当前状态”，会给出全量构建建议。</p>
   {% endif %}
 </section>
@@ -73,6 +108,9 @@
             {% if session.fetch[side].ok is true %}<span class="badge ok">已取得</span>
             {% elif session.fetch[side].ok is false %}<span class="badge error" title="{{ session.fetch[side].error }}">失败</span>
             {% else %}<span class="badge">待拉取</span>{% endif %}
+            {% if session.last_step and not session.last_step.ok and side in session.last_step.failed_sides %}
+              <span class="badge error">最近一步失败</span>
+            {% endif %}
           </td>
         </tr>
       {% endfor %}
@@ -84,6 +122,29 @@
 </section>
 
 {% include "_status.html" %}
+
+{% if settings.demo_faults %}
+<section class="card demo">
+  <h2>故障演示（仅演示模式）</h2>
+  <p class="muted">在指定深度让某一端拉取失败，用于观察“失败端标注 → 复查沿用旧历史 → 解除后重试”。故障切换对之后的新一步生效。</p>
+  <form method="post" action="{{ url_for('faults_route', session_id=session.id) }}" class="grid-form">
+    <label>发布端从该深度起失败
+      <input type="number" name="fault_release" min="0" max="{{ session.max_depth }}"
+             value="{{ fault_settings.fault_release_fetch }}" placeholder="0 = 关闭">
+    </label>
+    <label>候选端从该深度起失败
+      <input type="number" name="fault_candidate" min="0" max="{{ session.max_depth }}"
+             value="{{ fault_settings.fault_candidate_fetch }}" placeholder="0 = 关闭">
+    </label>
+    <label>两端完成后、保存进度前退出
+      <input type="number" name="fault_crash" min="0" max="{{ session.max_depth }}"
+             value="{{ fault_settings.fault_crash_depth }}" placeholder="0 = 关闭">
+    </label>
+    <div class="actions"><button type="submit">应用故障设置</button></div>
+  </form>
+  <p class="muted">两种故障：①单端拉取失败（上方设置 + 点“再拉取一步”）；②两端都完成后、保存进度前进程退出（点“再拉取一步”后服务返回模拟退出，重启服务并刷新本页）。</p>
+</section>
+{% endif %}
 
 <section class="card">
   <h2>推进样仓分支（演示暂停语义）</h2>

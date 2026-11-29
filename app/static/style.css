@@ -171,3 +171,5 @@ details.changes summary { cursor: pointer; color: var(--accent); font-size: 14px
 .events li { margin-bottom: 5px; }
 .event-kind { display: inline-block; min-width: 74px; font-family: ui-monospace, monospace; font-size: 11.5px; color: var(--muted); }
 .advances { padding-left: 18px; font-size: 13px; }
+.verdict.step-fail { background: #fff5f4; border-color: #f3c6c1; }
+.verdict.step-fail .badge { margin-left: 4px; }

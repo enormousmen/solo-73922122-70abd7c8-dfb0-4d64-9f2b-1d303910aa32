@@ -12,6 +12,12 @@ services:
       DEFAULT_MAX_DEPTH: "20"
       FLASK_SECRET_KEY: "local-demo-secret"
       SEED_SAMPLE_REPO: "1"
+      # On-page demo controls for the two failure scenarios.  Set to "0" for a
+      # plain deployment; the underlying FAULT_* switches are demo-only.
+      DEMO_FAULTS: "1"
+      # When 1, the "crash before saving progress" demo really exits the
+      # worker instead of returning a 500 page.
+      DEMO_CRASH_EXIT: "0"
     volumes:
       - build-filter-data:/data
     restart: unless-stopped
